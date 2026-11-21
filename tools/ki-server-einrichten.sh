@@ -24,6 +24,9 @@
 # =============================================================================
 set -euo pipefail
 
+# Nach "su" ohne "-" fehlt /usr/sbin im Suchpfad (useradd, iptables, unbound-checkconf …)
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"
+
 MODELL="${MODELL:-qwen3.6:35b-a3b}"
 KONTEXT="${KONTEXT:-32768}"
 ERLAUBT_DATEI=/etc/ollama-erlaubt
@@ -137,10 +140,14 @@ EOF
 
 ollama_installieren() {
   pakete curl:curl jq:jq zstd:zstd
-  if command -v ollama >/dev/null; then
+  if command -v ollama >/dev/null && id ollama >/dev/null 2>&1 \
+     && [[ -f /etc/systemd/system/ollama.service ]]; then
     info "Ollama ist schon installiert ($(ollama --version 2>/dev/null | tail -1)). Übersprungen."
   else
+    # Ein von Hand gestartetes "ollama serve" würde den Port blockieren
+    pkill -x ollama 2>/dev/null && sleep 2 || true
     curl -fsSL https://ollama.com/install.sh | sh
+    id ollama >/dev/null 2>&1 || abbruch "Der Benutzer ollama wurde nicht angelegt. Bitte mit 'su -' (mit Minus) root werden und erneut starten."
   fi
   mkdir -p "$(dirname "$DROPIN")"
   cat >"$DROPIN" <<EOF

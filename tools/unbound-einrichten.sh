@@ -33,6 +33,9 @@
 # =============================================================================
 set -euo pipefail
 
+# Nach "su" ohne "-" fehlt /usr/sbin im Suchpfad (useradd, iptables, unbound-checkconf …)
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:$PATH"
+
 DOMAIN="${DOMAIN:-home-albrecht.com}"
 UNBOUND_ADDR="127.0.0.1:5335"
 UNBOUND_CONF="/etc/unbound/unbound.conf.d/adguard-upstream.conf"
