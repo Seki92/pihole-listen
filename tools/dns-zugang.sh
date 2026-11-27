@@ -13,6 +13,7 @@
 #
 # Nutzung (auf server1741599491 als root):
 #   dns-zugang.sh [weitere IPs …]   einschränken, z. B. dns-zugang.sh 203.0.113.5
+#   dns-zugang.sh --ja [IPs …]      ohne Rückfrage einschränken
 #   dns-zugang.sh --status          zeigt die zugelassenen Clients je Server
 #   dns-zugang.sh --zurueck         alten Stand auf allen Servern wiederherstellen
 #
@@ -60,17 +61,38 @@ adressen_von() {
 }
 
 # Antworten beide Hauptserver noch? (Cache der Hauptserver wird vorher geleert)
+# test_ueber_hauptserver udp|tls|https  → gibt "ok/gesamt" aus
 test_ueber_hauptserver() {
-  local h d ok=0 gesamt=0 eintrag
+  local art=$1 h d ok=0 gesamt=0 eintrag opt=()
+  case "$art" in
+    udp)   opt=(+time=4 +tries=2) ;;
+    tls)   opt=(+tls +time=5 +tries=1) ;;      # DNS-over-TLS, Port 853
+    https) opt=(+https +time=5 +tries=1) ;;    # DNS-over-HTTPS, /dns-query
+  esac
   for eintrag in "${NUR_UPDATE_SERVER[@]}"; do anmelden "$eintrag"; agh POST cache_clear '{}' >/dev/null 2>&1; done
   for h in $HAUPTSERVER; do
     for d in $TESTDOMAINS; do
       gesamt=$((gesamt + 1))
-      dig +time=4 +tries=2 +short A "$d" @"$h" 2>/dev/null | grep -qE '^[0-9.]+$' && ok=$((ok + 1))
+      dig "${opt[@]}" +short A "$d" @"$h" 2>/dev/null | grep -qE '^[0-9.]+$' && ok=$((ok + 1))
     done
   done
   echo "$ok/$gesamt"
   (( ok * 2 > gesamt ))   # mehr als die Hälfte muss klappen
+}
+
+art_name() { case "$1" in udp) echo "DNS (Port 53)";; tls) echo "DNS-over-TLS";; https) echo "DNS-over-HTTPS";; esac; }
+
+# Sucht einen Weg, über den die Hauptserver diesem Server antworten → setzt TESTART
+testweg_finden() {
+  local art erg
+  TESTART=""
+  for art in udp tls https; do
+    if erg=$(test_ueber_hauptserver "$art"); then
+      printf '   %-16s %s Antworten – OK\n' "$(art_name "$art"):" "$erg"; TESTART=$art; return 0
+    fi
+    printf '   %-16s %s Antworten\n' "$(art_name "$art"):" "$erg"
+  done
+  return 1
 }
 
 zurueck() {
@@ -93,7 +115,11 @@ status() {
 }
 
 einschraenken() {
-  local a h adr erlaubt json eintrag liste=() vorher vorher_ok=0 fehler=0
+  local a h adr erlaubt json eintrag liste=() vorher_ok=0 fehler=0 ips=()
+  for a in "$@"; do
+    if [[ $a == --ja ]]; then DNS_ZUGANG_JA=1; else ips+=("$a"); fi
+  done
+  set -- "${ips[@]}"
   for a in "$@"; do
     python3 -c 'import sys, ipaddress; ipaddress.ip_network(sys.argv[1], strict=False)' "$a" 2>/dev/null \
       || abbruch "'$a' ist keine gültige IP-Adresse oder kein Netz."
@@ -109,9 +135,15 @@ einschraenken() {
 
   printf '\n== Diese Adressen dürfen danach dns1 bis dns6 abfragen:\n'
   printf '   %s\n' "${liste[@]}"
-  printf '\n== Vorab-Test über die Hauptserver: '
-  if vorher=$(test_ueber_hauptserver); then echo "$vorher Antworten – OK"; vorher_ok=1
-  else echo "$vorher Antworten"; info "Die Hauptserver antworten schon jetzt nicht zuverlässig – ich kann das Ergebnis danach nicht prüfen."; fi
+  printf '\n== Vorab-Test über die Hauptserver\n'
+  if testweg_finden; then
+    vorher_ok=1
+  else
+    info "Die Hauptserver antworten diesem Server über keinen Weg – das ist für die"
+    info "Änderung egal, ich kann sie danach nur nicht automatisch prüfen."
+    info "Prüfe danach selbst: Läuft das Internet zu Hause, und zeigt das Abfrageprotokoll"
+    info "von dns1 weiter Anfragen von 65.109.171.103 und 45.146.254.179? Sonst: --zurueck"
+  fi
   echo
   [[ ${DNS_ZUGANG_JA:-0} == 1 ]] || ja "Auf allen ${#SERVER[@]} DNS-Servern so einschränken?" || abbruch "Nichts geändert."
 
@@ -133,9 +165,9 @@ einschraenken() {
   done
 
   if (( vorher_ok )); then
-    printf '\n== Test danach über die Hauptserver: '
+    printf '\n== Test danach über die Hauptserver (%s): ' "$(art_name "$TESTART")"
     local nachher
-    if nachher=$(test_ueber_hauptserver); then
+    if nachher=$(test_ueber_hauptserver "$TESTART"); then
       echo "$nachher Antworten – alles funktioniert."
     else
       echo "$nachher Antworten – FEHLER!"
@@ -151,6 +183,7 @@ case "${1:-}" in
   --status)  status ;;
   --zurueck) zurueck ;;
   -h|--help) sed -n '3,22p' "$0" 2>/dev/null || echo "siehe Kopf des Skripts" ;;
+  --ja)      einschraenken "$@" ;;
   --*)       echo "Unbekannte Option: $1 (siehe --help)"; exit 2 ;;
   *)         einschraenken "$@" ;;
 esac
