@@ -15,6 +15,7 @@
 #   ssh-haerten.sh --pruefen           nur prüfen, nichts ändern
 #   ssh-haerten.sh --schluessel BENUTZER "ssh-ed25519 AAAA…"   Schlüssel hinterlegen
 #   ssh-haerten.sh --bestaetigen       Härtung behalten (aus der NEUEN Verbindung)
+#   ssh-haerten.sh --sofort            sofort abschalten, ohne Prüfung und Rückfallschutz
 #   ssh-haerten.sh --zurueck           Passwort-Login wieder erlauben
 #
 # Per GitHub:  bash <(curl -fsSL https://raw.githubusercontent.com/Seki92/pihole-listen/master/tools/ssh-haerten.sh) [Option]
@@ -69,9 +70,11 @@ ssh_log() { # Anmelde-Meldungen von sshd (Journal und auth.log)
     [[ -z ${1:-} ]] && cat /var/log/auth.log /var/log/auth.log.1 2>/dev/null; } || true
 }
 
+ANMELDUNGEN=""
 anmeldungen() { # anmeldungen BENUTZER publickey|password
   local art=$2; [[ $art == password ]] && art="(password|keyboard-interactive/pam)"
-  ssh_log | grep -cE "Accepted $art for $1 from" || true
+  [[ -n $ANMELDUNGEN ]] || ANMELDUNGEN=$(ssh_log | grep 'Accepted ' ; echo "-")
+  grep -cE "Accepted $art for $1 from" <<<"$ANMELDUNGEN" || true
 }
 
 benutzer_liste() { # root + echte Benutzer mit Login-Shell
@@ -176,7 +179,7 @@ bestaetigen() {
   login=$(login_benutzer)
   if [[ -r $ZEIT_MARKE ]] && command -v journalctl >/dev/null; then
     seit=$(date -d "@$(cat "$ZEIT_MARKE")" '+%Y-%m-%d %H:%M:%S')
-    n=$(ssh_log "$seit" | grep -c "Accepted publickey for $login from" || true)
+    n=$(ssh_log "$seit" | grep 'Accepted ' | grep -c "Accepted publickey for $login from" || true)
     if (( n == 0 )) && [[ ${1:-} != --trotzdem ]]; then
       abbruch "Seit der Härtung gab es keine neue Anmeldung per Schlüssel. Bitte aus einer NEUEN Verbindung bestätigen (falls du sicher bist: --bestaetigen --trotzdem)."
     fi
@@ -184,6 +187,24 @@ bestaetigen() {
   if has_systemd; then systemctl stop "$RUECK_UNIT.timer" 2>/dev/null; fi
   touch "$OK_MARKE"
   printf '\n   Bestätigt: SSH bleibt nur mit Schlüssel erreichbar.\n'
+}
+
+# Ohne Prüfung und ohne 5-Minuten-Rückfall: einfach Passwort-Login abschalten
+sofort() {
+  require_root
+  command -v sshd >/dev/null || abbruch "Kein SSH-Server (sshd) gefunden."
+  grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config \
+    || abbruch "/etc/ssh/sshd_config bindet sshd_config.d nicht ein."
+  printf '# Angelegt von ssh-haerten.sh --sofort – rückgängig: ssh-haerten.sh --zurueck\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nMaxAuthTries 3\n' > "$DATEI"
+  [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd
+  sshd -t 2>/dev/null || { rm -f "$DATEI"; abbruch "sshd lehnt die Einstellung ab – nichts geändert."; }
+  ssh_neu_laden || { rm -f "$DATEI"; abbruch "SSH ließ sich nicht neu laden – nichts geändert."; }
+  local wirksam; wirksam=$(sshd -T 2>/dev/null)
+  if grep -qx 'passwordauthentication no' <<<"$wirksam"; then
+    echo "   $(hostname): Passwort-Login AUS – nur noch Schlüssel."
+  else
+    echo "   $(hostname): WARNUNG – eine andere Einstellung erlaubt weiter Passwörter."
+  fi
 }
 
 zurueck() {
@@ -216,6 +237,7 @@ case "${1:-}" in
   --pruefen)      require_root; pruefen; exit 0 ;;
   --schluessel)   schluessel "${2:-}" "${3:-}" ;;
   --bestaetigen)  bestaetigen "${2:-}" ;;
+  --sofort)       sofort ;;
   --zurueck)      zurueck ;;
   -h|--help)      sed -n '3,22p' "$0" 2>/dev/null || echo "siehe Kopf des Skripts" ;;
   *)              echo "Unbekannte Option: $1 (siehe --help)"; exit 2 ;;
