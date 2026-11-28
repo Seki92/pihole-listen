@@ -426,20 +426,29 @@ hauptserver_ordnen() {
   if [[ $(jq -c '.fallback_dns // []' <<<"$DNS_INFO") != "[]" ]]; then
     info "Aktuelle Fallback-DNS (werden ersetzt):"; liste_zeigen "$(jq -c '.fallback_dns' <<<"$DNS_INFO")"
   fi
-  frage auswahl "Nummern der Server in Hongkong und Tokio, mit Leerzeichen getrennt"
+  frage auswahl "Welche Server nur als Reserve (Fallback)? Namen oder Nummern, z. B. dns3 dns6"
   [[ -n $auswahl ]] || abbruch "Nichts ausgewählt. Nichts wurde geändert."
+  local nummern=() treffer
   for n in $auswahl; do
-    [[ $n =~ ^[0-9]+$ ]] && (( n >= 1 && n <= anzahl )) || abbruch "Ungültige Nummer: $n"
+    if [[ $n =~ ^[0-9]+$ ]]; then
+      (( n >= 1 && n <= anzahl )) || abbruch "Ungültige Nummer: $n"
+      nummern+=("$n")
+    else  # Name, z. B. dns3 → passende Zeile suchen (muss eindeutig sein)
+      treffer=$(jq -r --arg n "$n" 'to_entries | map(select(.value | test("[/.@]" + $n + "[.:/]"))) | map(.key + 1) | @tsv' <<<"$allgemein")
+      [[ $treffer =~ ^[0-9]+$ ]] || abbruch "'$n' passt zu keinem oder mehreren Upstreams."
+      nummern+=("$treffer")
+    fi
   done
-  auswahl=$(printf '%s\n' $auswahl | jq -R 'tonumber - 1' | jq -cs 'unique')
+  # shellcheck disable=SC2086
+  auswahl=$(printf '%s\n' "${nummern[@]}" | jq -R 'tonumber - 1' | jq -cs 'unique')
 
   haupt=$(jq -c --argjson a "$auswahl" 'to_entries | map(select(.key | IN($a[]) | not) | .value)' <<<"$allgemein")
   neu_fb=$(jq -c --argjson a "$auswahl" 'to_entries | map(select(.key | IN($a[])) | .value)' <<<"$allgemein")
   [[ $haupt != "[]" ]] || abbruch "Es muss mindestens ein Server als Haupt-Upstream übrig bleiben."
   neu_up=$(jq -cn --argjson h "$haupt" --argjson s "$spezial" '$h + $s')
 
-  info "Haupt-Upstreams (Deutschland/Finnland):"; liste_zeigen "$neu_up"
-  info "Nur als Fallback (Asien):";              liste_zeigen "$neu_fb"
+  info "Haupt-Upstreams (werden immer gefragt):"; liste_zeigen "$neu_up"
+  info "Nur als Reserve (Fallback):";              liste_zeigen "$neu_fb"
   ja "So übernehmen?" || abbruch "Abgebrochen. Nichts wurde geändert."
   sichern
   testen_und_anwenden "$neu_up" "$neu_fb" "$haupt"
