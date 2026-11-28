@@ -155,7 +155,11 @@ testen_und_anwenden() {
   info "Test durch AdGuard:"
   jq -r 'to_entries[] | "     \(if .value == "OK" then "OK     " else "FEHLER " end) \(.key)\(if .value == "OK" then "" else ": \(.value)" end)"' \
     <<<"$ergebnis"
-  ok=$(jq -n --argjson e "$ergebnis" --argjson p "$pflicht" '[ $p[] | select($e[.] == "OK") ] | length')
+  # Neuere AdGuard-Versionen hängen den Standard-Port an (tls://x → tls://x:853) – vor dem Vergleich entfernen
+  ok=$(jq -n --argjson e "$ergebnis" --argjson p "$pflicht" '
+    def norm: sub(":(853|443|53|784)(?=(/|$))"; "");
+    ([ $e | to_entries[] | select(.value == "OK") | .key | norm ]) as $gut
+    | [ $p[] | norm | select(. as $u | $gut | index($u)) ] | length')
   (( ok > 0 )) || abbruch "Kein Haupt-Upstream hat den Test bestanden. Nichts wurde geändert."
 
   agh POST dns_config "$(jq -cn --argjson u "$up" --argjson f "$fb" '{upstream_dns: $u, fallback_dns: $f}')" >/dev/null \
