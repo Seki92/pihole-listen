@@ -15,6 +15,7 @@
 # Nutzung (auf dem Nextcloud-Server als root):
 #   bash <(curl -fsSL https://raw.githubusercontent.com/Seki92/pihole-listen/master/tools/nextcloud-reparieren.sh)
 #   Anderer Pfad:  NC_DIR=/pfad/zur/nextcloud bash <(curl -fsSL …)
+#   Schneller zweiter Lauf (ohne Sofortlauf der Hintergrundjobs und ohne die lange Reparatur):  … --kurz
 #
 
 set -uo pipefail
@@ -29,6 +30,12 @@ occ()     { runuser -u www-data -- php "$NC/occ" "$@"; }
 apt_install() { DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null 2>&1; }
 hat_modul() { local m; m=$(php -m 2>/dev/null); grep -qix "$1" <<<"$m"; }
 
+KURZ=0
+case "${1:-}" in
+  --kurz) KURZ=1 ;;
+  "") ;;
+  *) abbruch "Unbekannte Option: $1   (erlaubt: --kurz)" ;;
+esac
 [[ $EUID -eq 0 ]] || abbruch "Bitte als root ausführen (su -)."
 [[ -f $NC/occ ]] || abbruch "Keine Nextcloud unter $NC gefunden. Pfad angeben: NC_DIR=/pfad/zur/nextcloud vor den Befehl setzen."
 occ status >/dev/null 2>&1 || abbruch "occ funktioniert nicht – bitte die Ausgabe von: runuser -u www-data -- php $NC/occ status"
@@ -40,6 +47,17 @@ echo "config.php gesichert: $sicherung   (zurück: cp -a $sicherung $NC/config/c
 # ---------------------------------------------------------------- 1. Cron
 schritt "1. Hintergrundjobs"
 occ background:cron >/dev/null 2>&1 && ok "Modus auf Cron gestellt"
+if ! command -v crontab >/dev/null; then
+  warn "cron war gar nicht installiert – deshalb liefen die Hintergrundjobs nicht. Wird installiert."
+  weg=$(zcat -f /var/log/apt/history.log* 2>/dev/null | awk -v RS= '/(Remove|Purge):[^\n]*[ ,]cron:/ {
+          match($0, /Start-Date: [^\n]*/); d = substr($0, RSTART + 12, RLENGTH - 12)
+          c = "?"; if (match($0, /Commandline: [^\n]*/)) c = substr($0, RSTART + 13, RLENGTH - 13)
+          print "     entfernt am " d " durch: " c }')
+  [[ -n $weg ]] && printf '%s\n' "$weg"
+  apt_install cron
+  command -v crontab >/dev/null || abbruch "cron ließ sich nicht installieren: apt-get install cron"
+fi
+apt-mark manual cron >/dev/null 2>&1     # schützt cron davor, von "apt autoremove" entfernt zu werden
 zeile="*/5 * * * * php -f $NC/cron.php"
 tab=$(crontab -u www-data -l 2>/dev/null)
 if grep -qF "$NC/cron.php" <<<"$tab"; then
@@ -47,14 +65,17 @@ if grep -qF "$NC/cron.php" <<<"$tab"; then
 else
   printf '%s\n%s\n' "$tab" "$zeile" | sed '/^$/d' | crontab -u www-data - && ok "Cronjob angelegt: $zeile"
 fi
-command -v cron >/dev/null || apt_install cron
 systemctl enable --now cron >/dev/null 2>&1 && ok "Cron-Dienst läuft"
+if [[ $KURZ -eq 1 ]]; then
+  ok "Sofortlauf übersprungen (--kurz)"
+else
 echo "   Führe die Hintergrundjobs jetzt einmal aus (kann ein paar Minuten dauern) ..."
 if out=$(timeout 900 runuser -u www-data -- php -f "$NC/cron.php" 2>&1) && [[ -z $out ]]; then
   ok "Hintergrundjobs gelaufen"
 else
   warn "cron.php meldet etwas – vermutlich der Grund, warum es seit Tagen nicht lief:"
   printf '%s\n' "${out:-(Abbruch nach 15 Minuten oder Fehlercode ohne Meldung)}" | tail -n 15 | sed 's/^/     /'
+fi
 fi
 letzter=$(occ config:app:get core lastcron 2>/dev/null)
 [[ $letzter =~ ^[0-9]+$ ]] && echo "   Letzter Lauf laut Nextcloud: $(date -d "@$letzter" '+%d.%m.%Y %H:%M')"
@@ -68,11 +89,15 @@ db db:add-missing-primary-keys "fehlende Schlüssel ergänzt"
 
 # ---------------------------------------------------------------- 3. Mimetypes
 schritt "3. Dateitypen (Mimetype-Migration)"
+if [[ $KURZ -eq 1 ]]; then
+  ok "übersprungen (--kurz)"
+else
 echo "   Läuft (bis zu 30 Minuten) ..."
 if timeout 1800 runuser -u www-data -- php "$NC/occ" maintenance:repair --include-expensive >/dev/null 2>&1; then
   ok "Reparatur inkl. Mimetype-Migration durchgelaufen"
 else
   warn "maintenance:repair --include-expensive ist nicht sauber durchgelaufen"
+fi
 fi
 
 # ---------------------------------------------------------------- 4. Cache
@@ -170,14 +195,37 @@ fi
 
 # ---------------------------------------------------------------- 8. Ergebnis
 schritt "8. Was Nextcloud jetzt noch meldet"
-occ setupchecks 2>/dev/null | grep -E '⚠|✗' | sed 's/^[[:space:]]*/   /' || echo "   nichts mehr – alles grün"
-schritt "Häufigste Fehler im Nextcloud-Log"
 command -v jq >/dev/null || apt_install jq
+pruef=$(occ setupchecks --output=json 2>/dev/null)   # Exit-Code ist bei Warnungen ≠ 0 – daher nur die Ausgabe auswerten
+if jq -e 'type == "object"' >/dev/null 2>&1 <<<"$pruef"; then
+  offen=$(jq -r '.[] | .[] | select(.severity == "warning" or .severity == "error")
+                 | (if .severity == "error" then "✗ " else "⚠ " end) + (.name // "?") + ": "
+                   + ((.description // "") | gsub("\n+"; "\n       "))' <<<"$pruef" 2>/dev/null)
+else   # Fallback: Textausgabe, Warnzeilen samt eingerückter Details
+  offen=$(occ setupchecks 2>/dev/null | awk '/✓|ℹ/ || /:[[:space:]]*$/ {z=0} /⚠|✗/ {z=1} z' | sed 's/^[[:space:]]*//')
+fi
+if [[ -n $offen ]]; then
+  printf '%s\n' "$offen" | sed 's/^/   /'
+else
+  echo "   nichts mehr – alles grün"
+fi
+
+schritt "Häufigste Fehler im Nextcloud-Log"
 log=$(occ config:system:get logfile 2>/dev/null)
 [[ -n $log ]] || log="$(occ config:system:get datadirectory 2>/dev/null)/nextcloud.log"
-if [[ -r $log ]]; then
-  tail -n 20000 "$log" | jq -rR 'fromjson? | select((.level // 0) >= 3) | "\(.app // "?"): \((.message // "" | tostring)[0:140])"' 2>/dev/null \
-    | sort | uniq -c | sort -rn | head -8 | sed 's/^/  /'
+if ! command -v jq >/dev/null; then
+  warn "jq fehlt (apt-get install jq) – Log-Auswertung übersprungen"
+elif [[ -r $log ]]; then
+  echo "   Logdatei: $log ($(du -h "$log" | cut -f1))"
+  fehler=$(grep -E '"level":[34][,}]' "$log" \
+    | jq -rR 'fromjson? | "\(.app // "?"): \((.message // "" | tostring | gsub("\\s+"; " "))[0:150])"' 2>/dev/null \
+    | sort | uniq -c | sort -rn | head -10)
+  if [[ -n $fehler ]]; then
+    printf '%s\n' "$fehler" | sed 's/^/  /'
+    echo "   Letzter Fehler: $(grep -E '"level":[34][,}]' "$log" | tail -n 1 | jq -rR 'fromjson? | .time // "?"' 2>/dev/null)"
+  else
+    echo "   keine Einträge mit Stufe Fehler/Fatal gefunden"
+  fi
 else
   echo "   Log nicht gefunden ($log)"
 fi

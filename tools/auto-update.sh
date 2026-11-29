@@ -45,6 +45,9 @@ F2B_IGNOREIP=""            # eigene IPs/Netze, die nie gesperrt werden sollen,
 
 # --- Dienste, die nach dem Update laufen müssen (nur wenn vorhanden) ---
 WATCH_SERVICES="apache2 nginx php*-fpm ssh fail2ban mariadb mysql AdGuardHome unbound docker"
+# Diese Pakete entfernt "apt autoremove" nie – auch wenn sie nur als Abhängigkeit markiert sind
+# (sonst kann z. B. cron verschwinden und Nextcloud-Hintergrundjobs laufen nicht mehr)
+PROTECT_PACKAGES="cron cron-daemon-common anacron systemd-cron openssh-server fail2ban nftables iptables rsyslog sudo curl ca-certificates apache2 nginx mariadb-server mysql-server redis-server unbound docker-ce"
 
 LOG_FILE="/var/log/auto-update.log"
 
@@ -324,6 +327,17 @@ handle_reboot() {
 
 # ------------------------------- Update-Lauf -------------------------------
 
+protect_packages() {
+  local p auto
+  auto=$(apt-mark showauto 2>/dev/null)
+  # shellcheck disable=SC2086
+  for p in $PROTECT_PACKAGES $(dpkg-query -W -f='${Package}\n' 'php*-fpm' 2>/dev/null); do
+    if grep -qxF "$p" <<<"$auto"; then
+      apt-mark manual "$p" >/dev/null 2>&1 && log "Vor autoremove geschützt: $p"
+    fi
+  done
+}
+
 do_update() {
   export DEBIAN_FRONTEND=noninteractive
   export NEEDRESTART_MODE=a           # Ubuntu: betroffene Dienste automatisch neu starten
@@ -354,6 +368,10 @@ do_update() {
   fi
 
   log "Nicht mehr benötigte Pakete entfernen ..."
+  protect_packages
+  local weg
+  weg=$(apt-get -s autoremove --purge 2>/dev/null | awk '/^(Remv|Purg) / {printf "%s ", $2}')
+  [[ -n $weg ]] && log "Wird entfernt: $weg"
   apt-get "${APT_OPTS[@]}" autoremove --purge || failed=1
   apt-get "${APT_OPTS[@]}" autoclean || failed=1
 
