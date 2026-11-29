@@ -10,7 +10,11 @@
 #   5. Einstellungen: Telefonregion DE, Wartungsfenster nachts
 #   6. Webserver: .well-known-Weiterleitungen (Kalender/Kontakte), nötige Apache-Module
 #   7. Zwei-Faktor-Anmeldung (TOTP-App) installieren – einschalten musst du sie selbst
-#   8. Zum Schluss: verbleibende Hinweise und die häufigsten Fehler im Log
+#   8. Apps aktualisieren (behebt z. B. defekte Libresign-Version)
+#   9. Virenscanner: ClamAV einrichten, damit files_antivirus Uploads nicht mehr blockiert
+#      (zu wenig RAM → files_antivirus wird abgeschaltet); defekter G-DATA-Scanner wird abgeschaltet
+#  10. Log: häufigste Fehler zeigen, Loglevel prüfen, riesiges altes Log packen
+#  11. Zum Schluss: was Nextcloud noch meldet
 #
 # Nutzung (auf dem Nextcloud-Server als root):
 #   bash <(curl -fsSL https://raw.githubusercontent.com/Seki92/pihole-listen/master/tools/nextcloud-reparieren.sh)
@@ -47,13 +51,13 @@ echo "config.php gesichert: $sicherung   (zurück: cp -a $sicherung $NC/config/c
 # ---------------------------------------------------------------- 1. Cron
 schritt "1. Hintergrundjobs"
 occ background:cron >/dev/null 2>&1 && ok "Modus auf Cron gestellt"
+weg=$(zcat -f /var/log/apt/history.log* 2>/dev/null | awk -v RS= '/(Remove|Purge):[^\n]*[ ,]cron:/ {
+        match($0, /Start-Date: [^\n]*/); d = substr($0, RSTART + 12, RLENGTH - 12)
+        c = "?"; if (match($0, /Commandline: [^\n]*/)) c = substr($0, RSTART + 13, RLENGTH - 13)
+        print "     cron wurde entfernt am " d " durch: " c }')
+[[ -n $weg ]] && { echo "   Info aus der Paket-Historie:"; printf '%s\n' "$weg"; }
 if ! command -v crontab >/dev/null; then
   warn "cron war gar nicht installiert – deshalb liefen die Hintergrundjobs nicht. Wird installiert."
-  weg=$(zcat -f /var/log/apt/history.log* 2>/dev/null | awk -v RS= '/(Remove|Purge):[^\n]*[ ,]cron:/ {
-          match($0, /Start-Date: [^\n]*/); d = substr($0, RSTART + 12, RLENGTH - 12)
-          c = "?"; if (match($0, /Commandline: [^\n]*/)) c = substr($0, RSTART + 13, RLENGTH - 13)
-          print "     entfernt am " d " durch: " c }')
-  [[ -n $weg ]] && printf '%s\n' "$weg"
   apt_install cron
   command -v crontab >/dev/null || abbruch "cron ließ sich nicht installieren: apt-get install cron"
 fi
@@ -193,24 +197,64 @@ else
   warn "TOTP-App ließ sich nicht installieren"
 fi
 
-# ---------------------------------------------------------------- 8. Ergebnis
-schritt "8. Was Nextcloud jetzt noch meldet"
+# ---------------------------------------------------------------- 8. Apps
+schritt "8. Apps aktualisieren"
 command -v jq >/dev/null || apt_install jq
-pruef=$(occ setupchecks --output=json 2>/dev/null)   # Exit-Code ist bei Warnungen ≠ 0 – daher nur die Ausgabe auswerten
-if jq -e 'type == "object"' >/dev/null 2>&1 <<<"$pruef"; then
-  offen=$(jq -r '.[] | .[] | select(.severity == "warning" or .severity == "error")
-                 | (if .severity == "error" then "✗ " else "⚠ " end) + (.name // "?") + ": "
-                   + ((.description // "") | gsub("\n+"; "\n       "))' <<<"$pruef" 2>/dev/null)
-else   # Fallback: Textausgabe, Warnzeilen samt eingerückter Details
-  offen=$(occ setupchecks 2>/dev/null | awk '/✓|ℹ/ || /:[[:space:]]*$/ {z=0} /⚠|✗/ {z=1} z' | sed 's/^[[:space:]]*//')
-fi
-if [[ -n $offen ]]; then
-  printf '%s\n' "$offen" | sed 's/^/   /'
+an=$(occ app:list --enabled --output=json 2>/dev/null)
+app_an() { jq -e --arg a "$1" '.enabled | has($a)' >/dev/null 2>&1 <<<"$an"; }
+neu=$(timeout 600 runuser -u www-data -- php "$NC/occ" app:update --all 2>&1 | grep -iE 'updated|aktualisiert' || true)
+if [[ -n $neu ]]; then printf '%s\n' "$neu" | sed 's/^/   OK: /'; else ok "alle Apps aktuell"; fi
+
+# ---------------------------------------------------------------- 9. Virenscanner
+schritt "9. Virenscanner"
+if app_an files_antivirus; then
+  mem_ges=$(awk '/^MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  mem_frei=$(awk '/^MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+  if ! systemctl is-active -q clamav-daemon && (( mem_ges < 4000 || mem_frei < 2000 )); then
+    occ app:disable files_antivirus >/dev/null 2>&1
+    warn "Zu wenig RAM für ClamAV (${mem_ges} MB gesamt, ${mem_frei} MB frei) – files_antivirus abgeschaltet, damit Uploads wieder gehen"
+  else
+    echo "   files_antivirus ist an, aber ClamAV fehlte → Uploads wurden blockiert. Richte ClamAV ein ..."
+    apt_install clamav-daemon clamav-freshclam
+    apt-mark manual clamav-daemon clamav-freshclam >/dev/null 2>&1
+    systemctl enable --now clamav-freshclam >/dev/null 2>&1
+    printf '   Lade Virendatenbank (beim ersten Mal 2–10 Minuten) '
+    for _ in $(seq 120); do
+      compgen -G '/var/lib/clamav/daily.c[lv]d' >/dev/null && compgen -G '/var/lib/clamav/main.c[lv]d' >/dev/null && break
+      printf '.'; sleep 5
+    done; echo
+    systemctl enable clamav-daemon >/dev/null 2>&1; systemctl restart clamav-daemon >/dev/null 2>&1
+    sock=$(awk '$1 == "LocalSocket" {print $2}' /etc/clamav/clamd.conf 2>/dev/null); sock=${sock:-/var/run/clamav/clamd.ctl}
+    printf '   Warte auf den Scanner '
+    for _ in $(seq 60); do [[ -S $sock ]] && break; printf '.'; sleep 3; done; echo
+    if [[ -S $sock ]] && clamdscan --no-summary - </etc/hostname 2>/dev/null | grep -q 'OK$'; then
+      max=$(awk '$1 == "StreamMaxLength" {print $2}' /etc/clamav/clamd.conf 2>/dev/null)
+      case ${max:-25M} in
+        *[Mm]) max=$(( ${max%[Mm]} * 1024 * 1024 )) ;;
+        *[Kk]) max=$(( ${max%[Kk]} * 1024 )) ;;
+        *[!0-9]*|"") max=26214400 ;;
+      esac
+      occ config:app:set files_antivirus av_mode --value=socket >/dev/null 2>&1
+      occ config:app:set files_antivirus av_socket --value="$sock" >/dev/null 2>&1
+      occ config:app:set files_antivirus av_stream_max_length --value="$max" >/dev/null 2>&1
+      occ config:app:set files_antivirus av_max_file_size --value=-1 >/dev/null 2>&1
+      ok "ClamAV läuft, files_antivirus nutzt jetzt $sock – Uploads werden geprüft statt blockiert"
+      if app_an gdatavaas; then
+        occ app:disable gdatavaas >/dev/null 2>&1
+        ok "G-DATA-Scanner (gdatavaas, bekam keinen Zugang/Token) abgeschaltet – ClamAV übernimmt"
+      fi
+    else
+      occ app:disable files_antivirus >/dev/null 2>&1
+      warn "ClamAV startet nicht – files_antivirus abgeschaltet, damit Uploads wieder gehen. Status: systemctl status clamav-daemon"
+    fi
+  fi
 else
-  echo "   nichts mehr – alles grün"
+  ok "files_antivirus ist aus – nichts zu tun"
+  if app_an gdatavaas; then echo "   Hinweis: G-DATA-Scanner (gdatavaas) ist an, bekommt aber teils keinen Token"; fi
 fi
 
-schritt "Häufigste Fehler im Nextcloud-Log"
+# ---------------------------------------------------------------- 10. Log
+schritt "10. Nextcloud-Log"
 log=$(occ config:system:get logfile 2>/dev/null)
 [[ -n $log ]] || log="$(occ config:system:get datadirectory 2>/dev/null)/nextcloud.log"
 if ! command -v jq >/dev/null; then
@@ -218,16 +262,46 @@ if ! command -v jq >/dev/null; then
 elif [[ -r $log ]]; then
   echo "   Logdatei: $log ($(du -h "$log" | cut -f1))"
   fehler=$(grep -E '"level":[34][,}]' "$log" \
-    | jq -rR 'fromjson? | "\(.app // "?"): \((.message // "" | tostring | gsub("\\s+"; " "))[0:150])"' 2>/dev/null \
-    | sort | uniq -c | sort -rn | head -10)
-  if [[ -n $fehler ]]; then
-    printf '%s\n' "$fehler" | sed 's/^/  /'
-    echo "   Letzter Fehler: $(grep -E '"level":[34][,}]' "$log" | tail -n 1 | jq -rR 'fromjson? | .time // "?"' 2>/dev/null)"
-  else
-    echo "   keine Einträge mit Stufe Fehler/Fatal gefunden"
+    | jq -rR 'fromjson? | "\(.time // "?")\t\(.app // "?"): \((.message // "" | tostring | gsub("\\s+"; " "))[0:130])"' 2>/dev/null \
+    | awk -F'\t' '{n[$2]++; t[$2]=$1} END {for (k in n) printf "%8d  zuletzt %s  %s\n", n[k], substr(t[k],1,16), k}' \
+    | sed 's/zuletzt \(....-..-..\)T/zuletzt \1 /' | sort -rn | head -10)
+  if [[ -n $fehler ]]; then echo "   Häufigste Fehler (Anzahl, letztes Auftreten in UTC, Meldung):"; printf '%s\n' "$fehler"
+  else echo "   keine Einträge mit Stufe Fehler/Fatal"; fi
+
+  stufe=$(occ config:system:get loglevel 2>/dev/null)
+  if [[ $stufe =~ ^[01]$ ]]; then occ config:system:set loglevel --value=2 --type=integer >/dev/null 2>&1 && ok "Loglevel von $stufe auf 2 (Warnungen) gesetzt"; fi
+  rot=$(occ config:system:get log_rotate_size 2>/dev/null)
+  if [[ $rot == 0 ]]; then occ config:system:set log_rotate_size --value=104857600 --type=integer >/dev/null 2>&1 && ok "Log-Rotation bei 100 MB eingeschaltet"; fi
+
+  groesse=$(stat -c %s "$log")
+  if (( groesse > 500 * 1024 * 1024 )); then
+    besitzer=$(stat -c %U:%G "$log"); alt="$log.bis-$(date +%Y%m%d-%H%M)"
+    frei=$(df --output=avail -B1 "$(dirname "$log")" | tail -n 1)
+    if mv "$log" "$alt" && install -o "${besitzer%:*}" -g "${besitzer#*:}" -m 640 /dev/null "$log"; then
+      if (( frei > groesse / 4 )); then
+        setsid nohup nice -n 19 gzip "$alt" >/dev/null 2>&1 < /dev/null &
+        ok "Altes Log ($(numfmt --to=iec "$groesse")) beiseitegelegt → $alt.gz (wird im Hintergrund gepackt), neues Log ist leer"
+      else
+        ok "Altes Log beiseitegelegt → $alt (zu wenig Platz zum Packen – löschen mit: rm $alt)"
+      fi
+    else
+      warn "Konnte das Log nicht beiseitelegen"
+    fi
   fi
 else
   echo "   Log nicht gefunden ($log)"
 fi
+
+# ---------------------------------------------------------------- 11. Ergebnis
+schritt "11. Was Nextcloud jetzt noch meldet"
+pruef=$(occ setupchecks --output=json 2>/dev/null)   # Exit-Code ist bei Warnungen ≠ 0 – daher nur die Ausgabe auswerten
+if jq -e 'type == "object"' >/dev/null 2>&1 <<<"$pruef"; then
+  offen=$(jq -r '.[] | .[] | select(.severity == "warning" or .severity == "error")
+                 | (if .severity == "error" then "✗ " else "⚠ " end) + (.name // "?") + ": "
+                   + ((.description // "") | gsub("\\n+"; "\n       "))' <<<"$pruef" 2>/dev/null)
+else   # Fallback: Textausgabe, Warnzeilen samt eingerückter Details
+  offen=$(occ setupchecks 2>/dev/null | awk '/✓|ℹ/ || /:[[:space:]]*$/ {z=0} /⚠|✗/ {z=1} z' | sed 's/^[[:space:]]*//')
+fi
+if [[ -n $offen ]]; then printf '%s\n' "$offen" | sed 's/^/   /'; else echo "   nichts mehr – alles grün"; fi
 echo
-echo "Fertig. Offen bleibt HTTPS mit eigener Domain."
+echo "Fertig. Offen bleibt HTTPS mit eigener Domain (dann verschwindet auch die HSTS-Warnung)."
