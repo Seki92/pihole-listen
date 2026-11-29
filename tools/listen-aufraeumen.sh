@@ -81,7 +81,7 @@ AUS=(
 )
 
 abbruch() { printf '\nABBRUCH: %s\n' "$*" >&2; exit 1; }
-ja()      { local a=""; read -rp "$1 [j/N]: " a </dev/tty 2>/dev/null || return 1; [[ $a =~ ^[jJyY] ]]; }
+ja()      { local a=""; { : </dev/tty; } 2>/dev/null || return 1; read -rp "$1 [j/N]: " a </dev/tty || return 1; [[ $a =~ ^[jJyY] ]]; }
 
 [[ $EUID -eq 0 ]] || abbruch "Bitte als root ausführen (su -)."
 [[ -r $KONFIG ]] || abbruch "$KONFIG nicht gefunden – bitte auf server1741599491 ausführen."

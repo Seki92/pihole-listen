@@ -33,7 +33,7 @@ OK_MARKE="/run/ssh-haerten.ok"
 info()    { printf '   %s\n' "$*"; }
 warn()    { printf '   WARNUNG: %s\n' "$*"; }
 abbruch() { printf '\nABBRUCH: %s\n' "$*" >&2; exit 1; }
-ja()      { local a=""; read -rp "$1 [j/N]: " a </dev/tty 2>/dev/null || return 1; [[ $a =~ ^[jJyY] ]]; }
+ja()      { local a=""; { : </dev/tty; } 2>/dev/null || return 1; read -rp "$1 [j/N]: " a </dev/tty || return 1; [[ $a =~ ^[jJyY] ]]; }
 
 require_root() { [[ $EUID -eq 0 ]] || abbruch "Bitte als root ausführen (su -)."; }
 has_systemd()  { [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; }

@@ -40,7 +40,7 @@ echo "Schlüssel: $(ssh-keygen -l -f /dev/stdin <<<"$KEY")"
 if [[ ! -s $ZIELE ]]; then
   benutzer=$(logname 2>/dev/null || who am i 2>/dev/null | awk '{print $1}')
   benutzer=${benutzer:-$(id -un)}
-  read -rp "Mit welchem Benutzer meldest du dich auf deinen Servern an? [$benutzer]: " eingabe </dev/tty 2>/dev/null || eingabe=""
+  eingabe=""; { : </dev/tty; } 2>/dev/null && read -rp "Mit welchem Benutzer meldest du dich auf deinen Servern an? [$benutzer]: " eingabe </dev/tty
   benutzer=${eingabe:-$benutzer}
   {
     echo "# Server für ssh-schluessel-verteilen.sh – eine Zeile je Server: benutzer@host oder benutzer@host:port"
@@ -55,7 +55,7 @@ printf '\nZiel: %s Server aus %s\n' "${#ziele[@]}" "$ZIELE"
 # Einmal-Passwort (optional)
 PASSWORT="${SSHPASS:-}"
 if [[ -z $PASSWORT ]]; then
-  read -rsp "SSH-Passwort für alle Server (leer lassen = bei jedem Server einzeln fragen): " PASSWORT </dev/tty 2>/dev/null || PASSWORT=""
+  { : </dev/tty; } 2>/dev/null && read -rsp "SSH-Passwort für alle Server (leer lassen = bei jedem Server einzeln fragen): " PASSWORT </dev/tty
   echo
 fi
 if [[ -n $PASSWORT ]] && ! command -v sshpass >/dev/null; then
