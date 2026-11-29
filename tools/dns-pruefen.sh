@@ -12,9 +12,11 @@
 #   5. Bietet an, gefundene Sperren auf allen Servern mit einer Freigabe-Regel aufzuheben
 #
 # Nutzung (auf server1741599491, wo /etc/listen-update.conf liegt):
-#   dns-pruefen.sh                 WhatsApp + YouTube prüfen
-#   dns-pruefen.sh domain …        eigene Domains prüfen
-#   dns-pruefen.sh --ja …          Freigaben ohne Rückfrage eintragen
+#   dns-pruefen.sh                         alle bekannten Dienste prüfen
+#   dns-pruefen.sh streaming               Netflix, Disney+, Sky/WOW, Paramount+ (+ Conviva)
+#   dns-pruefen.sh whatsapp youtube        einzelne Dienste: whatsapp youtube netflix disney sky wow paramount
+#   dns-pruefen.sh beispiel.de …           eigene Domains prüfen
+#   dns-pruefen.sh --ja …                  Freigaben ohne Rückfrage eintragen
 #
 # Per GitHub:  bash <(curl -fsSL https://raw.githubusercontent.com/Seki92/pihole-listen/master/tools/dns-pruefen.sh) [domain …]
 #
@@ -23,27 +25,56 @@ set -uo pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 KONFIG="${LISTEN_UPDATE_CONF:-/etc/listen-update.conf}"
 
-STANDARD_DOMAINS="g.whatsapp.net e1.whatsapp.net mmg.whatsapp.net media-fra3-1.cdn.whatsapp.net pps.whatsapp.net
-static.whatsapp.net v.whatsapp.net graph.whatsapp.com web.whatsapp.com
-www.youtube.com m.youtube.com youtubei.googleapis.com i.ytimg.com i9.ytimg.com s.ytimg.com yt3.ggpht.com
-yt4.ggpht.com yt3.googleusercontent.com lh3.googleusercontent.com redirector.googlevideo.com
-jnn-pa.googleapis.com www.gstatic.com"
-SUCHWOERTER="whatsapp ytimg ggpht googleusercontent googlevideo youtube"
+# Je Dienst: Testdomains (werden direkt geprüft) | Domain-Endungen (für das Abfrageprotokoll und Freigaben)
+declare -A TEST=(
+  [whatsapp]="g.whatsapp.net e1.whatsapp.net mmg.whatsapp.net media-fra3-1.cdn.whatsapp.net pps.whatsapp.net static.whatsapp.net v.whatsapp.net graph.whatsapp.com web.whatsapp.com"
+  [youtube]="www.youtube.com m.youtube.com youtubei.googleapis.com i.ytimg.com i9.ytimg.com s.ytimg.com yt3.ggpht.com yt4.ggpht.com yt3.googleusercontent.com redirector.googlevideo.com jnn-pa.googleapis.com"
+  [netflix]="www.netflix.com api-global.netflix.com secure.netflix.com appboot.netflix.com android.prod.cloud.netflix.com nrdp.prod.cloud.netflix.com push.prod.netflix.com ichnaea.netflix.com customerevents.netflix.com assets.nflxext.com occ-0-1001-1360.1.nflxso.net"
+  [disney]="www.disneyplus.com disney.api.edge.bamgrid.com global.edge.bamgrid.com disney.playback.edge.bamgrid.com prod-static.disney-plus.net appconfigs.disney-plus.net cdn.registerdisney.go.com"
+  [sky]="www.sky.de skygo.sky.de www.wowtv.de wowtv.de web.static.nowtv.com"
+  [paramount]="www.paramountplus.com saa.paramountplus.com saa.cbsi.com vod-gcs-cedexis.cbsaavideo.com thumbnails.cbsig.net bakery.pplus.paramount.tech"
+  [conviva]="cws.conviva.com livepass.conviva.com"
+)
+declare -A ENDUNG=(
+  [whatsapp]="whatsapp.net whatsapp.com"
+  [youtube]="youtube.com ytimg.com ggpht.com googlevideo.com youtubei.googleapis.com jnn-pa.googleapis.com yt3.googleusercontent.com"
+  [netflix]="netflix.com netflix.net nflxvideo.net nflximg.net nflximg.com nflxext.com nflxso.net"
+  [disney]="disneyplus.com disney-plus.net bamgrid.com dssott.com disneystreaming.com registerdisney.go.com"
+  [sky]="sky.de wowtv.de nowtv.com sky.com"
+  [paramount]="paramountplus.com paramount.tech cbsi.com cbsaavideo.com cbsivideo.com cbsig.net"
+  [conviva]="conviva.com"
+)
+ALLE_DIENSTE="whatsapp youtube netflix disney sky paramount conviva"
+# Server, die bei Streaming-Domains NICHT antworten sollten (falsche Region → Apps sperren)
+AUSLAND="${AUSLAND:-dns3 dns6}"
 
 schritt() { printf '\n== %s\n' "$*"; }
 abbruch() { printf '\nABBRUCH: %s\n' "$*" >&2; exit 1; }
 ja()      { local a=""; { : </dev/tty; } 2>/dev/null || return 1; read -rp "$1 [j/N]: " a </dev/tty || return 1; [[ $a =~ ^[jJyY] ]]; }
 
-JA=0; DOMAINS=()
+JA=0; DIENSTE=""; EIGENE=""
 for a in "$@"; do
-  case "$a" in
-    --ja) JA=1 ;;
-    -*)   abbruch "Unbekannte Option: $a" ;;
-    *)    DOMAINS+=("$a") ;;
+  case "${a,,}" in
+    --ja)              JA=1 ;;
+    -*)                abbruch "Unbekannte Option: $a" ;;
+    wow)               DIENSTE+=" sky" ;;
+    disney+|disneyplus) DIENSTE+=" disney" ;;
+    paramount+)        DIENSTE+=" paramount" ;;
+    streaming)         DIENSTE+=" netflix disney sky paramount conviva" ;;
+    alles|alle)        DIENSTE+=" $ALLE_DIENSTE" ;;
+    *.*)               EIGENE+=" ${a,,}" ;;
+    *) if [[ -n ${TEST[${a,,}]:-} ]]; then DIENSTE+=" ${a,,}"
+       else abbruch "Unbekannt: $a   (Dienste: $ALLE_DIENSTE streaming wow – oder eine Domain)"; fi ;;
   esac
 done
-# shellcheck disable=SC2206
-[[ ${#DOMAINS[@]} -gt 0 ]] || DOMAINS=($STANDARD_DOMAINS)
+[[ -n $DIENSTE || -n $EIGENE ]] || DIENSTE=$ALLE_DIENSTE
+DIENSTE=$(tr ' ' '\n' <<<"$DIENSTE" | awk 'NF && !s[$0]++' | paste -sd' ' -)
+DOMAINS=(); ENDUNGEN=()
+for d in $DIENSTE; do
+  read -ra t <<<"${TEST[$d]}";   DOMAINS+=("${t[@]}")
+  read -ra t <<<"${ENDUNG[$d]}"; ENDUNGEN+=("${t[@]}")
+done
+for d in $EIGENE; do DOMAINS+=("$d"); ENDUNGEN+=("$d"); done
 
 [[ $EUID -eq 0 ]] || abbruch "Bitte als root ausführen (su -)."
 [[ -r $KONFIG ]] || abbruch "$KONFIG nicht gefunden – bitte auf server1741599491 ausführen."
@@ -78,7 +109,7 @@ freigabe_fuer() { # regel getestete_domain
 }
 
 HAUPT=(); for e in "${NUR_UPDATE_SERVER[@]}"; do anmelden "$e"; HAUPT+=("$HOST"); done
-echo "Hauptserver: ${HAUPT[*]:-keine}   Edge-Server: ${#SERVER[@]}   Domains: ${#DOMAINS[@]}"
+echo "Hauptserver: ${HAUPT[*]:-keine}   Edge-Server: ${#SERVER[@]}   Dienste: ${DIENSTE:-–}${EIGENE:+  eigene:$EIGENE}   (${#DOMAINS[@]} Testdomains)"
 
 # ---------------------------------------------------------------- 1. Direkte Abfrage
 schritt "1. Abfrage über die Hauptserver (DNS-over-TLS) im Vergleich zu Quad9 ungefiltert"
@@ -139,31 +170,41 @@ fi
 
 # ---------------------------------------------------------------- 3. Abfrageprotokoll
 schritt "3. Was die Geräte zuletzt bekommen haben (Abfrageprotokoll der Hauptserver)"
+endungen_json=$(printf '%s\n' "${ENDUNGEN[@]}" | jq -R . | jq -cs .)
+ausland_json=$(tr ' ' '\n' <<<"$AUSLAND" | awk NF | jq -R . | jq -cs .)
+ql_treffer=""   # gesperrte Einträge aus dem Protokoll – gleiche Spalten wie $treffer
 for e in "${NUR_UPDATE_SERVER[@]}"; do
   anmelden "$e"
   letzte=$(agh GET "querylog?limit=1" 2>/dev/null | jq -r '(.data // [])[0] | select(.) | "\(.time[0:19] | sub("T"; " ")) von \(.client)"' 2>/dev/null)
   echo "   $KURZ: letzte Anfrage überhaupt: ${letzte:-keine im Protokoll}"
   alle="[]"
-  for w in $SUCHWOERTER; do
+  for w in "${ENDUNGEN[@]}"; do
     ql=$(agh GET "querylog?search=$w&limit=300&response_status=all" 2>/dev/null) || continue
     alle=$(jq -c --argjson a "$alle" '$a + (.data // [])' <<<"$ql" 2>/dev/null || echo "$alle")
   done
-  jq -r '
+  # nur Domains, die wirklich auf eine der Endungen enden; doppelte Einträge entfernen
+  alle=$(jq -c --argjson s "$endungen_json" '
     unique_by([.time, .question.name, .question.type])
-    | ("#\t\(length)"),
-      ([.[] | select(((.reason // "") | test("^Filtered")) or ((.status // "NOERROR") != "NOERROR")
-                     or (((.elapsedMs // "0") | tonumber? // 0) > 1500))
-        | {d: .question.name,
-           art: (if (.reason // "" | test("^Filtered")) then "gesperrt (\(.reason))"
-                 elif (.status // "NOERROR") != "NOERROR" then "Fehler \(.status)" else "langsam" end),
-           t: (.time // ""), up: (.upstream // "")}]
-       | group_by([.d, .art])[] | (sort_by(.t) | last) as $l
-       | [length, $l.d, $l.art, ($l.t[0:16] | sub("T"; " ")), $l.up] | @tsv)' <<<"$alle" 2>/dev/null \
-  | awk -F'\t' -v s="$KURZ" '
-      $1 == "#" {gesamt = $2; next}
-      {z[++n] = sprintf("     %5d×  %-34s %-30s zuletzt %s  %s", $1, $2, $3, $4, $5)}
-      END {printf "   %s: %d Anfragen gefunden, davon %d Domain(s) mit Problem\n", s, gesamt, n
-           for (i = 1; i <= n && i <= 20; i++) print z[i]}'
+    | [.[] | (.question.name // "" | ascii_downcase | rtrimstr(".")) as $n
+           | select(any($s[]; . as $x | $n == $x or ($n | endswith("." + $x)))) | .question.name = $n]' <<<"$alle" 2>/dev/null || echo "[]")
+  ql_treffer+=$(jq -r --arg k "$KURZ" '.[] | select((.reason // "") == "FilteredBlackList")
+                 | [$k, .question.name, .reason, ((.rules // [])[0].text // ""), "Abfrageprotokoll"] | @tsv' <<<"$alle" 2>/dev/null)$'\n'
+  jq -r --argjson aus "$ausland_json" '
+    ("#\t\(length)\t\([.[] | select((.upstream // "") as $u | any($aus[]; . as $a | $u | test($a)))] | length)"),
+    ([.[] | select(((.reason // "") | test("^Filtered")) or ((.status // "NOERROR") != "NOERROR")
+                   or (((.elapsedMs // "0") | tonumber? // 0) > 1500))
+      | {d: .question.name,
+         art: (if (.reason // "" | test("^Filtered")) then "gesperrt (\(.reason))"
+               elif (.status // "NOERROR") != "NOERROR" then "Fehler \(.status)" else "langsam" end),
+         t: (.time // ""), up: (.upstream // "")}]
+     | group_by([.d, .art])[] | (sort_by(.t) | last) as $l
+     | [length, $l.d, $l.art, ($l.t[0:16] | sub("T"; " ")), $l.up] | @tsv)' <<<"$alle" 2>/dev/null \
+  | awk -F'\t' -v s="$KURZ" -v aus="$AUSLAND" '
+      $1 == "#" {gesamt = $2; ausland = $3; next}
+      {z[++n] = sprintf("     %5d×  %-38s %-30s zuletzt %s  %s", $1, $2, $3, $4, $5)}
+      END {printf "   %s: %d passende Anfragen, davon %d Domain(s) mit Problem\n", s, gesamt, n
+           if (ausland > 0) printf "     ACHTUNG: %d davon wurden über %s beantwortet (Ausland → Streaming-Apps sperren oft)\n", ausland, aus
+           for (i = 1; i <= n && i <= 30; i++) print z[i]}'
 done
 
 # ---------------------------------------------------------------- 4. Einstellungen
@@ -194,7 +235,7 @@ echo "    Hauptserver der einzige Absender – ein Ratelimit dort bremst ALLE Ge
 # ---------------------------------------------------------------- 5. Freigeben
 regeln=$(while IFS=$'\t' read -r _ d g r _; do
            [[ -n $d && $g == FilteredBlackList ]] && freigabe_fuer "$r" "$d" && echo
-         done <<<"$treffer" | sort -u)
+         done <<<"$treffer"$'\n'"$ql_treffer" | sort -u)
 if [[ -n $regeln ]]; then
   schritt "5. Freigeben"
   echo "   Diese Regeln würden auf allen Servern unter 'Eigene Filterregeln' eingetragen:"
